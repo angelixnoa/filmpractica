@@ -1,12 +1,12 @@
 import os
 import random
-
 import requests
 import streamlit as st
 from dotenv import load_dotenv
 
-# Local: read .env. Streamlit Cloud: read App Settings -> Secrets.
 load_dotenv()
+
+TOKEN = os.getenv("TMDB_TOKEN")
 
 API_URL = "https://api.themoviedb.org/3/discover/movie"
 POSTER_BASE = "https://image.tmdb.org/t/p/w500"
@@ -18,163 +18,286 @@ MOODS = {
     "🚀 Хочу приключения": "12|28",
     "🤯 Хочу подумать": "18|9648|878",
     "😌 Что-нибудь лёгкое": "35|10751|16",
-    "🕵️ Хочу загадку": "9648|80|53",
+    # МОЁ ИЗМЕНЕНИЕ №1: новое настроение (драма + история + музыка)
+    "🎭 Хочу сильную историю": "18|36|10402",
+}
+
+# PRO №1: список жанров TMDB (название -> id)
+GENRES = {
+    "Боевик": 28,
+    "Приключения": 12,
+    "Мультфильм": 16,
+    "Комедия": 35,
+    "Криминал": 80,
+    "Документальный": 99,
+    "Драма": 18,
+    "Семейный": 10751,
+    "Фэнтези": 14,
+    "История": 36,
+    "Ужасы": 27,
+    "Музыка": 10402,
+    "Детектив": 9648,
+    "Мелодрама": 10749,
+    "Фантастика": 878,
+    "Триллер": 53,
+    "Военный": 10752,
+    "Вестерн": 37,
 }
 
 
-def get_token():
-    """Read the TMDB Read Access Token from .env or Streamlit Cloud Secrets."""
-    token = os.getenv("TMDB_TOKEN")
+def get_movies(mood, company, min_rating, year_from, count,
+               chosen_genres, genre_mode):
+    if not TOKEN:
+        raise ValueError("Не найден TMDB_TOKEN в файле .env")
 
-    if not token:
-        try:
-            token = st.secrets.get("TMDB_TOKEN")
-        except Exception:
-            token = None
+    if chosen_genres:
+        # PRO №1: жанры, выбранные вручную, главнее настроения.
+        # "|" значит "любой из жанров", "," значит "все жанры сразу".
+        separator = "|" if genre_mode == "Любой из выбранных" else ","
+        genres = separator.join(str(GENRES[name]) for name in chosen_genres)
+    else:
+        genres = MOODS[mood]
 
-    if isinstance(token, str):
-        token = token.strip().strip('"').strip("'")
-
-    return token or None
-
-
-def get_movies(mood, company, min_rating, year_from, count):
-    token = get_token()
-    if not token:
-        raise ValueError(
-            "Не найден TMDB_TOKEN. Локально добавь его в .env, "
-            "а на Streamlit Cloud — в Settings → Secrets."
-        )
-
-    genres = MOODS[mood]
-    if company == "👨‍👩‍👧 С семьёй":
-        genres = "10751|16"
+        # Для семейного просмотра делаем отдельное безопасное правило.
+        if company == "👨‍👩‍👧 С семьёй":
+            genres = "10751|16"
 
     headers = {
-        "Authorization": f"Bearer {token}",
+        "Authorization": f"Bearer {TOKEN}",
         "accept": "application/json",
     }
+
     params = {
         "language": "ru-RU",
         "sort_by": "popularity.desc",
         "include_adult": "false",
         "with_genres": genres,
-        "vote_average.gte": float(min_rating),
+        "vote_average.gte": min_rating,
         "vote_count.gte": 200,
-        "primary_release_date.gte": f"{int(year_from)}-01-01",
+        "primary_release_date.gte": f"{year_from}-01-01",
     }
 
-    response = requests.get(API_URL, headers=headers, params=params, timeout=20)
-
-    if response.status_code == 401:
-        raise PermissionError(
-            "TMDB вернул 401 Unauthorized. Проверь, что в Secrets указан "
-            "именно API Read Access Token, а имя секрета точно TMDB_TOKEN. "
-            "Не используй вместо него API Key (v3 auth)."
-        )
-    if response.status_code == 429:
-        raise RuntimeError(
-            "TMDB временно ограничил количество запросов (429). "
-            "Подожди немного и попробуй снова."
-        )
-
-    response.raise_for_status()
-    data = response.json()
-    movies = data.get("results", [])
-    random.shuffle(movies)
-    return movies[:int(count)], data
-
-
-st.set_page_config(page_title="MovieMatch", page_icon="🎬", layout="wide")
-st.title("🎬 MovieMatch")
-st.write("Выбери настроение — получи фильмы из реального API TMDB.")
-
-with st.sidebar:
-    st.header("О MovieMatch")
-    st.write(
-        "Приложение получает реальные данные о фильмах через TMDB API "
-        "и подбирает варианты по выбранным фильтрам."
+    response = requests.get(
+        API_URL,
+        headers=headers,
+        params=params,
+        timeout=10,
     )
 
+    response.raise_for_status()
+
+    data = response.json()
+
+    movies = data.get("results", [])
+    random.shuffle(movies)
+
+    return movies[:count], data
+
+
+# ---------- ИЗБРАННОЕ (PRO №2) ----------
+# st.session_state — память страницы: данные не пропадают,
+# пока ты не закроешь вкладку или не обновишь страницу.
+
+if "favorites" not in st.session_state:
+    st.session_state.favorites = {}   # id фильма -> данные фильма
+
+if "movies" not in st.session_state:
+    st.session_state.movies = []
+
+if "raw_data" not in st.session_state:
+    st.session_state.raw_data = None
+
+
+def add_favorite(movie):
+    st.session_state.favorites[movie["id"]] = movie
+
+
+def remove_favorite(movie_id):
+    st.session_state.favorites.pop(movie_id, None)
+
+
+def show_card(movie):
+    poster_path = movie.get("poster_path")
+
+    if poster_path:
+        st.image(POSTER_BASE + poster_path, width=250)
+
+    st.subheader(movie.get("title", "Без названия"))
+
+    release_date = movie.get("release_date") or "дата неизвестна"
+
+    st.write(
+        f"⭐ {movie.get('vote_average', 0):.1f} "
+        f"· {release_date[:4]}"
+    )
+
+    # МОЁ ИЗМЕНЕНИЕ №3: показываем ещё одно поле из JSON
+    st.caption(f"👥 Голосов: {movie.get('vote_count', 0)}")
+
+    overview = movie.get("overview")
+    st.write(overview if overview else "Описание отсутствует.")
+
+    if movie["id"] in st.session_state.favorites:
+        st.button(
+            "✅ В избранном",
+            key=f"fav_{movie['id']}",
+            disabled=True,
+        )
+    else:
+        st.button(
+            "⭐ В избранное",
+            key=f"fav_{movie['id']}",
+            on_click=add_favorite,
+            args=(movie,),
+        )
+
+
+# ---------- ИНТЕРФЕЙС ----------
+
+st.set_page_config(
+    page_title="MovieMatch",
+    page_icon="🎬",
+    layout="wide",
+)
+
+# Боковая панель с избранным
+with st.sidebar:
+    st.header("⭐ Избранное")
+
+    if not st.session_state.favorites:
+        st.write("Пока пусто. Нажми «⭐ В избранное» под фильмом.")
+    else:
+        for fav_id, fav in list(st.session_state.favorites.items()):
+            year = (fav.get("release_date") or "")[:4]
+            st.write(f"**{fav.get('title', 'Без названия')}** ({year})")
+            st.caption(f"⭐ {fav.get('vote_average', 0):.1f}")
+            st.button(
+                "🗑 Удалить",
+                key=f"del_{fav_id}",
+                on_click=remove_favorite,
+                args=(fav_id,),
+            )
+            st.divider()
+
+st.title("🎬 MovieMatch")
+st.write("Выбери настроение — получи фильмы из реального API.")
+
 mood = st.selectbox("Какое настроение?", list(MOODS.keys()))
+
 company = st.radio(
     "С кем смотрим?",
-    ["👤 Один / одна", "❤️ Вдвоём", "👨‍👩‍👧 С семьёй", "🎉 С друзьями"],
+    [
+        "👤 Один / одна",
+        "❤️ Вдвоём",
+        "👨‍👩‍👧 С семьёй",
+        "🎉 С друзьями",
+    ],
     horizontal=True,
 )
+
+# PRO №1: выбор нескольких жанров
+chosen_genres = st.multiselect(
+    "Жанры (необязательно — если выбрать, они заменят настроение)",
+    list(GENRES.keys()),
+)
+
+genre_mode = st.radio(
+    "Как искать по выбранным жанрам?",
+    ["Любой из выбранных", "Все выбранные сразу"],
+    horizontal=True,
+)
+
 min_rating = st.slider(
-    "Минимальный рейтинг", min_value=5.0, max_value=9.0,
-    value=6.5, step=0.1,
+    "Минимальный рейтинг",
+    min_value=5.0,
+    max_value=9.0,
+    value=7.0,
+    step=0.1,
 )
+
 year_from = st.number_input(
-    "Фильмы не старше года", min_value=1980, max_value=2026,
-    value=2010, step=1,
+    "Фильмы не старше года",
+    min_value=1980,
+    max_value=2026,
+    value=2010,
+    step=1,
 )
-count = st.slider("Сколько фильмов показать?", min_value=3, max_value=9, value=4)
+
+# МОЁ ИЗМЕНЕНИЕ №2: можно выбрать, сколько фильмов показать
+count = st.slider(
+    "Сколько фильмов показать?",
+    min_value=3,
+    max_value=6,
+    value=3,
+)
 
 if st.button("🎬 Подобрать фильмы", type="primary"):
     try:
-        with st.spinner("Ищем фильмы в TMDB..."):
-            movies, raw_data = get_movies(
-                mood, company, min_rating, int(year_from), count
-            )
-
-        if not movies:
-            st.warning(
-                "Ничего не найдено. Попробуй снизить рейтинг "
-                "или выбрать другой год/настроение."
-            )
-        else:
-            st.success(f"Нашли фильмов: {len(movies)}")
-            columns = st.columns(min(3, len(movies)))
-
-            for index, movie in enumerate(movies):
-                with columns[index % len(columns)]:
-                    poster_path = movie.get("poster_path")
-                    if poster_path:
-                        st.image(
-                            POSTER_BASE + poster_path,
-                            use_container_width=True,
-                        )
-                    else:
-                        st.caption("Постер отсутствует")
-
-                    st.subheader(movie.get("title") or "Без названия")
-                    release_date = movie.get("release_date") or "дата неизвестна"
-                    year = (
-                        release_date[:4]
-                        if release_date != "дата неизвестна"
-                        else release_date
-                    )
-                    rating = movie.get("vote_average") or 0
-                    popularity = movie.get("popularity") or 0
-                    st.write(f"⭐ Рейтинг: {rating:.1f} · {year}")
-                    st.caption(f"Популярность TMDB: {popularity:.1f}")
-                    st.write(movie.get("overview") or "Описание отсутствует.")
-
-            with st.expander("🔍 Посмотреть сырой ответ API (JSON)"):
-                st.json(raw_data.get("results", [])[:3])
-
-    except PermissionError as error:
-        st.error(str(error))
-    except ValueError as error:
-        st.error(str(error))
-    except requests.exceptions.Timeout:
-        st.error("TMDB не ответил вовремя. Попробуй ещё раз чуть позже.")
-    except requests.exceptions.ConnectionError:
-        st.error(
-            "Не удалось подключиться к TMDB. Проверь интернет, "
-            "доступность api.themoviedb.org и попробуй ещё раз."
+        movies, raw_data = get_movies(
+            mood,
+            company,
+            min_rating,
+            int(year_from),
+            count,
+            chosen_genres,
+            genre_mode,
         )
+
+        # Запоминаем результат, чтобы он не исчезал
+        # при нажатии на «В избранное»
+        st.session_state.movies = movies
+        st.session_state.raw_data = raw_data
+        st.session_state.searched = True
+
     except requests.exceptions.HTTPError as error:
-        status = error.response.status_code if error.response is not None else "неизвестен"
-        st.error(f"TMDB вернул HTTP-ошибку: {status}")
-    except requests.exceptions.RequestException as error:
-        st.error(f"Ошибка сетевого запроса: {error}")
+        status = error.response.status_code
+        st.session_state.movies = []
+        st.session_state.raw_data = None
+        st.session_state.searched = False
+
+        if status == 401:
+            st.error("Ошибка 401. Проверь TMDB_TOKEN.")
+        elif status == 429:
+            st.error("Ошибка 429. Слишком много запросов. Попробуй позже.")
+        else:
+            st.error(f"API вернул ошибку: {status}")
+
+    except requests.exceptions.RequestException:
+        st.session_state.searched = False
+        st.error(
+            "Не удалось подключиться к API. "
+            "Проверь интернет и попробуй ещё раз."
+        )
+
     except Exception as error:
-        st.error(f"Непредвиденная ошибка: {error}")
+        st.session_state.searched = False
+        st.error(f"Ошибка: {error}")
+
+# Показ результатов (берём из памяти страницы)
+if st.session_state.get("searched"):
+    movies = st.session_state.movies
+
+    if not movies:
+        st.warning(
+            "Ничего не найдено. "
+            "Попробуй снизить рейтинг, изменить год или жанры."
+        )
+    else:
+        # Карточки по 3 в ряд
+        for start in range(0, len(movies), 3):
+            row = movies[start:start + 3]
+            columns = st.columns(3)
+
+            for column, movie in zip(columns, row):
+                with column:
+                    show_card(movie)
+
+        with st.expander("🔍 Посмотреть сырой ответ API"):
+            st.json(st.session_state.raw_data["results"][:3])
 
 st.divider()
+
 st.caption(
-    "This product uses the TMDB API but is not endorsed or certified by TMDB."
+    "This product uses the TMDB API "
+    "but is not endorsed or certified by TMDB."
 )
